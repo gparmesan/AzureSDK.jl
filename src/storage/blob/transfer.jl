@@ -88,13 +88,6 @@ function _parallel_foreach(f, produce, n::Int)
     return nothing
 end
 
-"Apply `f` to `items` with at most `n` concurrent tasks; results in order. The first error is rethrown as is."
-function _parallel_map(f, items::AbstractVector, n::Int)
-    results = Vector{Any}(undef, length(items))
-    _parallel_foreach(i -> (results[i] = f(items[i])), put -> foreach(put, eachindex(items)), n)
-    return results
-end
-
 function _progress(hook, lk, counter::Ref{Int64}, n, total)
     hook === nothing && return nothing
     cur = @lock lk (counter[] += n)
@@ -398,7 +391,7 @@ function download_blob(b::BlobClient; kwargs...)
     props = _blob_properties_from_headers(resp, b)
     blob_size = something(_parse_content_range_total(_hdr(resp, "Content-Range")), Int64(length(body)))
     size = len === nothing ? max(0, blob_size - start) : min(Int64(len), max(0, blob_size - start))
-    length(body) > size && (body = body[1:size])
+    length(body) > size && resize!(body, size)
     props.size = size
     if len !== nothing || offset !== nothing
         props.content_range = size == 0 ? nothing : "bytes $(start)-$(start + size - 1)/$(blob_size)"
@@ -424,25 +417,80 @@ function _verify_md5(resp, body)
         throw(ContentValidationError("MD5 mismatch: the downloaded content was corrupted in transit"))
 end
 
-"Fetch relative range [rel, rel+n) of the download."
-function _fetch_range(d::StorageStreamDownloader, rel::Int64, n::Int64)
+"""
+Fetch relative range [rel, rel+n) of the download. The body is written straight
+into `into` (a length-`n` buffer or view, e.g. part of `readall`'s result) or
+into a new exactly-sized vector, which is returned.
+"""
+function _fetch_range(d::StorageStreamDownloader, rel::Int64, n::Int64; into = nothing)
     b = d.client
+    dest = into === nothing ? Vector{UInt8}(undef, n) : into
+    length(dest) == n || throw(ArgumentError("destination has $(length(dest)) bytes, expected $(n)"))
+    sink = BodySink(dest)
     h = vcat(d.headers, ["x-ms-range" => _range_header(d.start + rel, n)])
     d.validate && push!(h, "x-ms-range-get-content-md5" => "true")
     attempt = 0
     while true
-        resp = _req(b, "GET", _blob_path(b); query = d.query, headers = h, timeout = d.timeout, operation = "download_blob")
-        body = resp.body
-        if length(body) == n
-            d.validate && _verify_md5(resp, body)
-            return body
+        resp = _req(
+            b, "GET", _blob_path(b); query = d.query, headers = h, timeout = d.timeout, operation = "download_blob",
+            response_sink = sink
+        )
+        if sink.n == n && sink_complete(sink)
+            d.validate && _verify_md5(resp, dest)
+            return dest
         end
         attempt += 1
         attempt > b.config.retry.retry_total &&
-            throw(IncompleteReadError("received $(length(body)) of $(n) bytes for a blob range"))
+            throw(IncompleteReadError("received $(sink.n) of $(n) bytes for a blob range"))
         sleep(AzureCore.backoff_delay(b.config.retry, attempt))
     end
     return
+end
+
+"""
+Fetch `ranges` with up to `max_concurrency` requests in flight and pass each
+chunk to `consume(chunk)` in order as soon as it and all earlier ones are
+ready. A new request starts whenever the oldest one is consumed, so a slow range
+delays only the writes after it, and at most `max_concurrency` chunks are held.
+"""
+function _fetch_in_order(consume, d::StorageStreamDownloader, ranges)
+    if d.max_concurrency <= 1
+        for (rel, n) in ranges
+            consume(_fetch_range(d, rel, n))
+        end
+        return nothing
+    end
+    inflight = Task[]
+    next = 1
+    try
+        while next <= length(ranges) || !isempty(inflight)
+            while next <= length(ranges) && length(inflight) < d.max_concurrency
+                rel, n = ranges[next]
+                push!(inflight, Threads.@spawn _fetch_range(d, rel, n))
+                next += 1
+            end
+            consume(_task_result(popfirst!(inflight)))
+        end
+    finally
+        # after an error, let the requests still running finish before returning
+        for t in inflight
+            try
+                wait(t)
+            catch
+            end
+        end
+    end
+    return nothing
+end
+
+"Result of a finished task; its exception is rethrown as is (not as a `TaskFailedException`)."
+function _task_result(t::Task)
+    return try
+        fetch(t)
+    catch err
+        err isa TaskFailedException && throw(err.task.exception)
+        rethrow()
+    end
 end
 
 _chunk_size(d::StorageStreamDownloader) = Int64(
@@ -463,18 +511,22 @@ Download and return everything not yet read.
 function readall(d::StorageStreamDownloader)
     data = @lock d.lock begin
         rest = d.size - d.consumed
-        out = Vector{UInt8}(undef, rest)
         nbuf = length(d.buffer) - d.bufpos + 1
-        copyto!(out, 1, d.buffer, d.bufpos, nbuf)
-        base = d.next_offset - nbuf        # relative offset corresponding to out[1]
         ranges = _remaining_ranges(d)
-        counter = Ref{Int64}(d.next_offset)
-        plk = ReentrantLock()
-        _parallel_map(ranges, d.max_concurrency) do (rel, n)
-            chunk = _fetch_range(d, rel, n)
-            copyto!(out, rel - base + 1, chunk, 1, n)
-            _progress(d.progress_hook, plk, counter, n, d.size)
-            nothing
+        out = if isempty(ranges) && d.bufpos == 1 && nbuf == rest
+            d.buffer        # the first response holds everything: hand it over without copying
+        else
+            o = Vector{UInt8}(undef, rest)
+            copyto!(o, 1, d.buffer, d.bufpos, nbuf)
+            base = d.next_offset - nbuf        # relative offset corresponding to o[1]
+            counter = Ref{Int64}(d.next_offset)
+            plk = ReentrantLock()
+            # each range is downloaded straight into its place in `o`
+            _parallel_foreach(put -> foreach(put, ranges), d.max_concurrency) do (rel, n)
+                _fetch_range(d, rel, n; into = view(o, (rel - base + 1):(rel - base + n)))
+                _progress(d.progress_hook, plk, counter, n, d.size)
+            end
+            o
         end
         d.buffer = UInt8[]
         d.bufpos = 1
@@ -497,15 +549,11 @@ function readinto(d::StorageStreamDownloader, stream::IO)
         if d.bufpos <= length(d.buffer)
             written += write(stream, view(d.buffer, d.bufpos:length(d.buffer)))
         end
-        ranges = _remaining_ranges(d)
         counter = Ref{Int64}(d.next_offset)
         plk = ReentrantLock()
-        for window in Iterators.partition(ranges, d.max_concurrency)
-            chunks = _parallel_map(r -> _fetch_range(d, r[1], r[2]), collect(window), d.max_concurrency)
-            for (c, (_, n)) in zip(chunks, window)
-                written += write(stream, c)
-                _progress(d.progress_hook, plk, counter, n, d.size)
-            end
+        _fetch_in_order(d, _remaining_ranges(d)) do chunk
+            written += write(stream, chunk)
+            _progress(d.progress_hook, plk, counter, length(chunk), d.size)
         end
         d.buffer = UInt8[]
         d.bufpos = 1

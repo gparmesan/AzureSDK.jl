@@ -36,10 +36,11 @@ mutable struct Entity
     session_locks::Dict{String, Any}
     session_locked_until::Dict{String, DateTime}
     requires_session::Bool
+    scheduled::Int            # upper bound on messages in state :scheduled (0: nothing to promote)
 end
 Entity(name; requires_session = false) = Entity(
     name, Stored[], 1, Dict{String, Vector{UInt8}}(), Dict{String, Any}(),
-    Dict{String, DateTime}(), requires_session
+    Dict{String, DateTime}(), requires_session, 0
 )
 
 mutable struct MLink
@@ -459,17 +460,24 @@ function enqueue!(b::Broker, e::Entity, m::A.AMQPMessage; state = :active)
     sid = m.properties === nothing ? nothing : m.properties.group_id
     msg = Stored(e.next_seq, m, NOW(), 0, nothing, NOW(), st, sched, sid, nothing)
     e.next_seq += 1
+    st === :scheduled && (e.scheduled += 1)
     push!(e.messages, msg)
     return msg
 end
 
 function promote_scheduled!(e::Entity)
+    e.scheduled == 0 && return      # avoid scanning the whole queue for every delivery
     now = NOW()
+    left = 0
     for m in e.messages
-        if m.state === :scheduled && m.scheduled !== nothing && m.scheduled <= now
+        m.state === :scheduled || continue
+        if m.scheduled !== nothing && m.scheduled <= now
             m.state = :active
+        else
+            left += 1
         end
     end
+    e.scheduled = left
     return
 end
 
@@ -529,7 +537,7 @@ function pump!(b::Broker, l::MLink)
             m = available(l.entity, l)
             m === nothing && break
             if l.settled_mode
-                filter!(x -> x !== m, l.entity.messages)
+                deleteat!(l.entity.messages, findfirst(x -> x === m, l.entity.messages))
                 raw = delivered_message(b, m)
                 send_delivery!(b, c, s, l, A.encode_message(raw), randuuid_bytes(), true)
             else

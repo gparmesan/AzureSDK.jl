@@ -328,7 +328,10 @@ function connect(tc::TransportConfig, cfg::ConnectionConfig)
     end
 end
 
-function connect(transport::AMQPTransport, cfg::ConnectionConfig)
+# Not specialised on the transport type: the handshake runs once per connection
+# and the code compiled for one transport (e.g. by the precompile workload) then
+# serves TCP, TLS and WebSocket connections alike.
+function connect(@nospecialize(transport::AMQPTransport), cfg::ConnectionConfig)
     reader = TransportReader(transport)
     handshake = Threads.@spawn begin
         cfg.sasl_mechanism === :none || _sasl_handshake!(transport, reader, cfg)
@@ -445,7 +448,7 @@ function _writer_loop(c::Connection)
                 while isready(c.outq) && buf.len < 256 * 1024
                     writebytes!(buf, take!(c.outq))
                 end
-                write_all(c.transport, buf.data[1:buf.len])
+                write_all(c.transport, view(buf.data, 1:buf.len))   # write_all is synchronous: no copy needed
             end
             c.last_sent_ns[] = time_ns()
         end

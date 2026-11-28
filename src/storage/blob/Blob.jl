@@ -23,7 +23,7 @@ import ...AzureCore: from_connection_string
 using ..Storage: StorageConfig, storage_request, storage_error, response_dict, build_url, parse_storage_connection_string,
     quote_url, unquote_url, encode_query, query_pairs, rfc1123, iso8601, to_utc, parse_datetime, md5, _authorize!,
     XElement, RawXML, xml_parse, xml_element, xml_document, xfind, xfindall, xtext, xchildtext, xattr, StorageErrorCode,
-    DEFAULT_API_VERSION, ContentValidationError
+    DEFAULT_API_VERSION, ContentValidationError, BodySink, sink_complete, XIndex, b64decode
 
 export BlobServiceClient, ContainerClient, BlobClient, BlobLeaseClient, StorageStreamDownloader, from_connection_string,
     from_container_url, from_blob_url, get_container_client, get_blob_client,

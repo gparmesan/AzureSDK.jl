@@ -18,11 +18,36 @@ const _RFC1123_FMT = Dates.dateformat"e, dd u yyyy HH:MM:SS"
 
 rfc1123(dt::DateTime) = Dates.format(dt, _RFC1123_FMT) * " GMT"
 
+const _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+@inline _digit(b::UInt8) = b - UInt8('0')
+@inline _isdigit(b::UInt8) = UInt8('0') <= b <= UInt8('9')
+
+# Fast path for the canonical form the service sends, "Mon, 05 Jan 2026 10:11:12 GMT"
+# (listings and headers carry several per blob); `nothing` means "use the general parser".
+function _parse_rfc1123_fast(t::AbstractString)
+    ncodeunits(t) == 29 || return nothing
+    b = codeunits(t)
+    (b[4] == UInt8(',') && b[5] == b[8] == b[12] == b[17] == b[26] == UInt8(' ') &&
+        b[20] == b[23] == UInt8(':') && b[27] == UInt8('G') && b[28] == UInt8('M') && b[29] == UInt8('T')) || return nothing
+    for i in (6, 7, 13, 14, 15, 16, 18, 19, 21, 22, 24, 25)
+        _isdigit(b[i]) || return nothing
+    end
+    mon = findfirst(m -> codeunits(m) == view(b, 9:11), _MONTHS)
+    mon === nothing && return nothing
+    num(i, n) = (v = 0; for k in i:(i + n - 1); v = 10v + _digit(b[k]); end; v)
+    y, d, H, M, S = num(13, 4), num(6, 2), num(18, 2), num(21, 2), num(24, 2)
+    (1 <= d <= Dates.daysinmonth(y, mon) && H < 24 && M < 60 && S < 60) || return nothing
+    return DateTime(y, mon, d, H, M, S)
+end
+
 "Parse an RFC 1123 or ISO 8601 timestamp (UTC) into a `DateTime`; `nothing` if absent/invalid."
 function parse_datetime(s)
     s isa AbstractString || return nothing
     t = strip(s)
     isempty(t) && return nothing
+    fast = _parse_rfc1123_fast(t)
+    fast === nothing || return fast
     if occursin(',', t)
         return tryparse(DateTime, replace(t, r"\s*GMT$" => ""), Dates.dateformat"e, d u y H:M:S")
     end
@@ -228,12 +253,70 @@ end
 # Shared Key signing
 # ---------------------------------------------------------------------------
 
-function _hget(headers, name)
-    ln = lowercase(name)
-    for (k, v) in headers
-        lowercase(k) == ln && return String(v)
+# Standard headers in the order they appear in the string to sign (Date is
+# always signed empty because x-ms-date is sent).
+const _SIGNED_HEADERS = (
+    "content-encoding", "content-language", "content-length", "content-md5", "content-type",
+    "if-modified-since", "if-match", "if-none-match", "if-unmodified-since", "range",
+)
+
+# The account key is decoded once and reused until a different key (e.g. after
+# a rotation with `update!`) is used.
+const _KEY_CACHE = Ref{Tuple{String, Vector{UInt8}}}(("", UInt8[]))
+const _KEY_CACHE_LOCK = ReentrantLock()
+
+function _decoded_key(key::AbstractString)
+    k = String(key)
+    cached = @lock _KEY_CACHE_LOCK _KEY_CACHE[]
+    (!isempty(k) && cached[1] == k) && return cached[2]
+    bytes = base64decode(k)
+    @lock _KEY_CACHE_LOCK (_KEY_CACHE[] = (k, bytes))
+    return bytes
+end
+
+const _B64_INV = let t = fill(0xff, 256)
+    for (i, c) in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        t[Int(c) + 1] = UInt8(i - 1)
     end
-    return ""
+    Tuple(t)
+end
+
+"""
+    b64decode(s) -> Vector{UInt8}
+
+`base64decode` with a fast path for padded standard Base64 without whitespace
+(what the service sends for MD5/CRC values); anything else is decoded by
+`Base64.base64decode` with its usual errors.
+"""
+function b64decode(s::AbstractString)
+    b = codeunits(s)
+    n = length(b)
+    (n > 0 && n % 4 == 0) || return base64decode(s)
+    pad = (b[n] == UInt8('=')) + (b[n - 1] == UInt8('='))
+    out = Vector{UInt8}(undef, 3 * (n ÷ 4) - pad)
+    o = 0
+    @inbounds for i in 1:4:n
+        last = i + 3 == n
+        q = 0x00000000
+        for k in 0:3
+            c = b[i + k]
+            if c == UInt8('=')
+                (last && k >= 4 - pad) || return base64decode(s)
+                v = 0x00
+            else
+                v = _B64_INV[c + 1]
+                v == 0xff && return base64decode(s)
+                (last && k >= 4 - pad) && return base64decode(s)
+            end
+            q = (q << 6) | v
+        end
+        for k in 0:2
+            o < length(out) || break
+            o += 1
+            out[o] = (q >> (16 - 8k)) % UInt8
+        end
+    end
+    return out
 end
 
 """
@@ -246,21 +329,27 @@ function shared_key_signature(
         account_name::AbstractString, account_key::AbstractString, method::AbstractString,
         url::AbstractString, headers
     )
-    clen = _hget(headers, "Content-Length")
-    clen == "0" && (clen = "")
-    canon = sort!(
-        [(lowercase(String(k)), strip(String(v))) for (k, v) in headers if startswith(lowercase(k), "x-ms-")];
-        by = first
-    )
+    # one pass over the headers (the first occurrence of a standard header wins)
+    std = Union{Nothing, String}[nothing for _ in _SIGNED_HEADERS]
+    canon = Tuple{String, String}[]
+    for (k, v) in headers
+        lk = lowercase(String(k))
+        if startswith(lk, "x-ms-")
+            push!(canon, (lk, String(strip(String(v)))))
+        else
+            i = findfirst(==(lk), _SIGNED_HEADERS)
+            (i === nothing || std[i] !== nothing) || (std[i] = String(v))
+        end
+    end
+    sort!(canon; by = first)
     u = URIs.URI(url)
     io = IOBuffer()
-    for part in (
-            uppercase(method), _hget(headers, "Content-Encoding"), _hget(headers, "Content-Language"), clen,
-            _hget(headers, "Content-MD5"), _hget(headers, "Content-Type"), "", _hget(headers, "If-Modified-Since"),
-            _hget(headers, "If-Match"), _hget(headers, "If-None-Match"), _hget(headers, "If-Unmodified-Since"),
-            _hget(headers, "Range"),
-        )
-        print(io, part, '\n')
+    print(io, uppercase(method), '\n')
+    for (i, name) in enumerate(_SIGNED_HEADERS)
+        v = something(std[i], "")
+        name == "content-length" && v == "0" && (v = "")
+        print(io, v, '\n')
+        name == "content-type" && print(io, '\n')     # Date
     end
     for (k, v) in canon
         print(io, k, ':', v, '\n')
@@ -273,7 +362,7 @@ function shared_key_signature(
     for k in sort!(collect(keys(params)))
         print(io, '\n', k, ':', join(sort!(params[k]), ","))
     end
-    sig = base64encode(SHA.hmac_sha256(base64decode(account_key), take!(io)))
+    sig = base64encode(SHA.hmac_sha256(_decoded_key(account_key), take!(io)))
     return "SharedKey $(account_name):$(sig)"
 end
 
@@ -621,18 +710,77 @@ _retriable_exception(err) = err isa Base.IOError || err isa EOFError || err isa 
     !occursin(r"certificate|x509|verif"i, sprint(showerror, err))
 
 """
+    BodySink(dest=nothing)
+
+`IO` that receives a response body (`response_sink` of [`storage_request`](@ref)).
+Bytes are copied straight into `dest` (a preallocated buffer or a contiguous view
+of one) while they fit; anything beyond that is kept separately, so an
+unexpectedly long body (an error document, a server ignoring the range) is
+never lost. `n` is the number of bytes received.
+"""
+mutable struct BodySink <: IO
+    dest::Union{Nothing, Vector{UInt8}, Base.FastContiguousSubArray{UInt8, 1, Vector{UInt8}}}
+    n::Int
+    extra::Vector{Vector{UInt8}}
+end
+BodySink(dest = nothing) = BodySink(dest, 0, Vector{UInt8}[])
+
+Base.isopen(::BodySink) = true
+Base.iswritable(::BodySink) = true
+function Base.unsafe_write(s::BodySink, p::Ptr{UInt8}, nb::UInt)
+    nb = Int(nb)
+    done = 0
+    d = s.dest
+    if d !== nothing && s.n < length(d)
+        done = min(nb, length(d) - s.n)
+        GC.@preserve d unsafe_copyto!(pointer(d, s.n + 1), p, done)
+    end
+    if done < nb
+        rest = Vector{UInt8}(undef, nb - done)
+        GC.@preserve rest unsafe_copyto!(pointer(rest), p + done, nb - done)
+        push!(s.extra, rest)
+    end
+    s.n += nb
+    return nb
+end
+Base.write(s::BodySink, b::UInt8) = (r = Ref(b); GC.@preserve r unsafe_write(s, Base.unsafe_convert(Ptr{UInt8}, r), UInt(1)); 1)
+
+"Forget what was received (before a retry)."
+reset!(s::BodySink) = (s.n = 0; empty!(s.extra); s)
+
+"Whether the whole body landed in `dest`."
+sink_complete(s::BodySink) = isempty(s.extra)
+
+"Everything received, as one new vector."
+function sink_bytes(s::BodySink)
+    out = Vector{UInt8}(undef, s.n)
+    k = s.dest === nothing ? 0 : min(s.n, length(s.dest))
+    k > 0 && copyto!(out, 1, s.dest, 1, k)
+    for piece in s.extra
+        copyto!(out, k + 1, piece, 1, length(piece))
+        k += length(piece)
+    end
+    return out
+end
+
+"""
     storage_request(cfg, method, path; query=[], headers=[], body=nothing, expected=nothing,
-                    timeout=nothing, operation="", raise=true, url=nothing) -> HTTP.Response
+                    timeout=nothing, operation="", raise=true, response_sink=nothing) -> HTTP.Response
 
 Send a signed request with retries. `expected` lists the success statuses
 (default: any 2xx). Unexpected statuses raise [`storage_error`](@ref) unless
 `raise=false`. `timeout` is the server-side operation timeout in seconds.
 The body must be a byte vector/string (replayable) or `nothing`.
+
+With a `response_sink` ([`BodySink`](@ref)) a successful response's body is
+written into the sink (it is reset before every attempt) and `resp.body` is
+`nothing`; unsuccessful responses carry their body as usual.
 """
 function storage_request(
         cfg::StorageConfig, method::AbstractString, path::AbstractString;
         query = Pair{String, String}[], headers = Pair{String, String}[], body = nothing, expected = nothing,
-        timeout = nothing, operation::AbstractString = "", raise::Bool = true
+        timeout = nothing, operation::AbstractString = "", raise::Bool = true,
+        response_sink::Union{Nothing, BodySink} = nothing
     )
     q = Pair{String, String}[String(k) => String(v) for (k, v) in query]
     timeout === nothing || push!(q, "timeout" => string(max(1, round(Int, timeout))))
@@ -658,6 +806,7 @@ function storage_request(
                 connect_timeout = cfg.connection_timeout, read_idle_timeout = cfg.read_timeout,
             )
             b = bodybytes === nothing ? UInt8[] : bodybytes
+            response_sink === nothing || (reset!(response_sink); kw = (; kw..., response_stream = response_sink))
             cfg.http_client === nothing ? HTTP.request(method, url, hdrs, b; kw...) :
                 HTTP.request(method, url, hdrs, b; client = cfg.http_client, kw...)
         catch err
@@ -674,6 +823,10 @@ function storage_request(
             end
             sleep(AzureCore.backoff_delay(cfg.retry, attempt))
             continue
+        end
+        if response_sink !== nothing && !(200 <= resp.status < 300)
+            # error responses keep their body (error code and message) on the response
+            resp = HTTP.Response(resp.status, resp.headers; body = sink_bytes(response_sink))
         end
         if resp.status == 401 && cfg.credential isa TokenCredential && !challenged
             tenant = _parse_bearer_challenge(resp)

@@ -22,7 +22,7 @@ function memory_pair()
     return MemoryTransport(b2a, a2b, UInt8[], 1), MemoryTransport(a2b, b2a, UInt8[], 1)
 end
 
-function read_some!(t::MemoryTransport, buf::Vector{UInt8})
+function read_some!(t::MemoryTransport, buf::AbstractVector{UInt8})
     while t.pos > length(t.pending)
         t.pending = try
             take!(t.incoming)
@@ -38,9 +38,9 @@ function read_some!(t::MemoryTransport, buf::Vector{UInt8})
     return n
 end
 
-function write_all(t::MemoryTransport, bytes::Vector{UInt8})
+function write_all(t::MemoryTransport, bytes::AbstractVector{UInt8})
     isopen(t.outgoing) || throw(Base.IOError("memory transport closed", 0))
-    put!(t.outgoing, copy(bytes))
+    put!(t.outgoing, Vector{UInt8}(bytes))   # always a copy: the caller may reuse `bytes`
     return nothing
 end
 
@@ -65,7 +65,7 @@ mutable struct LoopbackLink
 end
 
 mutable struct LoopbackPeer
-    transport::MemoryTransport
+    transport::AMQPTransport
     reader::TransportReader
     queues::Dict{String, Vector{Vector{UInt8}}}
     links::Dict{Tuple{UInt16, UInt32}, LoopbackLink}    # (channel, remote handle)
@@ -82,8 +82,8 @@ function _peer_frame(p::LoopbackPeer)
     return decode_frame(hdr, read_exact(p.reader, Int(frame_size(hdr)) - FRAME_HEADER_SIZE))
 end
 
-"Serve one client connection until it closes."
-function serve_loopback(t::MemoryTransport)
+"Serve one client connection (over any transport) until it closes."
+function serve_loopback(t::AMQPTransport)
     p = LoopbackPeer(
         t, TransportReader(t), Dict{String, Vector{Vector{UInt8}}}(),
         Dict{Tuple{UInt16, UInt32}, LoopbackLink}(), 0, 0
@@ -133,7 +133,9 @@ function _peer_pump!(p::LoopbackPeer, ch::UInt16, l::LoopbackLink)
         p.next_delivery += 1
         _peer_send(
             p, Transfer(
-                handle = l.handle, delivery_id = p.next_delivery, delivery_tag = reinterpret(UInt8, [hton(p.next_delivery)]),
+                handle = l.handle, delivery_id = p.next_delivery,
+                # 16 bytes, like Service Bus, whose clients read the tag as the message's lock token
+                delivery_tag = vcat(zeros(UInt8, 12), reinterpret(UInt8, [hton(p.next_delivery)])),
                 message_format = UInt32(0), settled = l.settled_mode
             ); channel = ch, payload = payload
         )

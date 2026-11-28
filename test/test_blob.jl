@@ -223,6 +223,50 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
         expected_to_sign = "PUT\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:Mon, 05 Jan 2026 10:11:12 GMT\nx-ms-meta-a:v\n" *
             "x-ms-version:2024-08-04\n/acct/c/b%20x\na:0,1\nb:2\ncomp:Metadata"
         @test sig == "SharedKey acct:" * base64encode(SHA.hmac_sha256(base64decode(DEVKEY), expected_to_sign))
+        # every standard header in its slot; the first occurrence wins; the decoded key follows rotations
+        hdrs = [
+            "Range" => "bytes=0-1", "If-Unmodified-Since" => "U", "If-None-Match" => "*", "if-match" => "\"e\"",
+            "If-Modified-Since" => "M", "Content-Type" => "text/plain", "Content-MD5" => "md5", "Content-Length" => "12",
+            "Content-Language" => "en", "Content-Encoding" => "gzip", "Content-Encoding" => "ignored",
+            "x-ms-date" => "D", "Date" => "not signed",
+        ]
+        to_sign = "GET\ngzip\nen\n12\nmd5\ntext/plain\n\nM\n\"e\"\n*\nU\nbytes=0-1\nx-ms-date:D\n/acct/c/b"
+        url = "https://acct.blob.core.windows.net/c/b"
+        @test S.shared_key_signature("acct", DEVKEY, "get", url, hdrs) ==
+            "SharedKey acct:" * base64encode(SHA.hmac_sha256(base64decode(DEVKEY), to_sign))
+        key2 = base64encode(rand(UInt8, 64))
+        @test S.shared_key_signature("acct", key2, "GET", url, hdrs) ==
+            "SharedKey acct:" * base64encode(SHA.hmac_sha256(base64decode(key2), to_sign))
+        @test S.shared_key_signature("acct", DEVKEY, "GET", url, hdrs) ==
+            "SharedKey acct:" * base64encode(SHA.hmac_sha256(base64decode(DEVKEY), to_sign))
+    end
+
+    @testset "fast parsers and body sink" begin
+        for v in (UInt8[], rand(UInt8, 1), rand(UInt8, 2), rand(UInt8, 3), rand(UInt8, 16), rand(UInt8, 100))
+            @test S.b64decode(base64encode(v)) == v
+        end
+        for bad in ("abc", "ab=c", "a===", "YQ=a", "Y===", "YWJj\n")      # irregular input: same as base64decode
+            @test (try S.b64decode(bad) catch err typeof(err) end) == (try base64decode(bad) catch err typeof(err) end)
+        end
+        @test S.parse_datetime("Mon, 05 Jan 2026 10:11:12 GMT") == DateTime(2026, 1, 5, 10, 11, 12)
+        @test S.parse_datetime("Tue, 29 Feb 2028 23:59:59 GMT") == DateTime(2028, 2, 29, 23, 59, 59)
+        @test S.parse_datetime("Mon, 5 Jan 2026 10:11:12 GMT") == DateTime(2026, 1, 5, 10, 11, 12)   # general parser
+        @test S.parse_datetime("Mon, 30 Feb 2026 10:11:12 GMT") === nothing
+        @test S.parse_datetime("Mon, 05 Xyz 2026 10:11:12 GMT") === nothing
+        x = S.xml_parse("<P><A>1</A><B>2</B><A>3</A><C><D>x</D></C><E/></P>")
+        xi = S.XIndex(x)
+        @test S.xchildtext(xi, "A") == "1" && S.xchildtext(xi, "B") == "2" && S.xchildtext(xi, "Z") === nothing
+        @test S.xchildtext(xi, "C") == "" && S.xchildtext(xi, "E") == ""
+        @test S.xtext(S.xml_parse("<a>x<b/>y</a>")) == "xy"
+        dest = zeros(UInt8, 4)
+        sink = S.BodySink(view(dest, 2:3))
+        write(sink, UInt8[1, 2, 3]); write(sink, 0x04)
+        @test dest == UInt8[0, 1, 2, 0] && sink.n == 4 && !S.sink_complete(sink) && S.sink_bytes(sink) == UInt8[1, 2, 3, 4]
+        S.reset!(sink); write(sink, UInt8[9])
+        @test S.sink_complete(sink) && S.sink_bytes(sink) == UInt8[9] && dest == UInt8[0, 9, 2, 0]
+        s2 = S.BodySink()          # no destination: everything is kept aside
+        write(s2, UInt8[5, 6])
+        @test S.sink_bytes(s2) == UInt8[5, 6] && !S.sink_complete(s2)
     end
 
     @testset "SAS layout" begin
@@ -507,6 +551,38 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
             @test read(d, 100) == data[501:600]
             @test collect(Iterators.take(chunks(d), 1))[1] == data[601:3000]
             @test eof(d)
+            # readinto with a slow range: chunks are still written in order
+            slow_first = Ref(true)
+            inner = ms.handler
+            ms.handler = function (r)
+                if occursin("bytes=4000-", get(r.headers, "x-ms-range", "")) && slow_first[]
+                    slow_first[] = false
+                    sleep(0.3)
+                end
+                return inner(r)
+            end
+            empty!(ms.requests)
+            io = IOBuffer()
+            @test readinto(download_blob(small; max_concurrency = 3), io) == length(data)
+            @test take!(io) == data
+            @test length(ms.requests) == 1 + 6
+            ms.handler = inner
+            # an error in one range surfaces as the storage error, with the service's message
+            fail = Ref(false)
+            ms.handler = r -> fail[] && occursin("bytes=6000-", get(r.headers, "x-ms-range", "")) ?
+                HTTP.Response(404, ["x-ms-error-code" => "BlobNotFound"], xml_error("BlobNotFound", "gone away")) : inner(r)
+            d = download_blob(small; max_concurrency = 3)
+            fail[] = true
+            err = try readall(d); nothing catch e; e end
+            @test err isa ResourceNotFoundError && occursin("gone away", sprint(showerror, err))
+            d = download_blob(small; max_concurrency = 3)
+            err = try readinto(d, IOBuffer()); nothing catch e; e end
+            @test err isa ResourceNotFoundError
+            ms.handler = inner
+            # a blob that fits in the first response is returned without copying
+            d = download_blob(small; offset = 0, length = 1000)
+            buf = d.buffer
+            @test readall(d) === buf && buf == data[1:1000]
         end
 
         @testset "uploads: request shapes" begin

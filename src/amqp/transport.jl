@@ -4,17 +4,18 @@
 abstract type AMQPTransport end
 
 """
-    read_some!(t::AMQPTransport, buf::Vector{UInt8}) -> Int
+    read_some!(t::AMQPTransport, buf::AbstractVector{UInt8}) -> Int
 
-Read at least one and at most `length(buf)` bytes; throw `EOFError` on end of
-stream.
+Read at least one and at most `length(buf)` bytes into `buf` (a `Vector` or a
+contiguous view of one); throw `EOFError` on end of stream.
 """
 function read_some! end
 
 """
-    write_all(t::AMQPTransport, bytes::Vector{UInt8})
+    write_all(t::AMQPTransport, bytes::AbstractVector{UInt8})
 
-Write all of `bytes` to the transport.
+Write all of `bytes` (a `Vector` or a contiguous view of one) to the
+transport. The caller may reuse `bytes` once this returns.
 """
 function write_all end
 
@@ -24,12 +25,12 @@ mutable struct SocketTransport{C} <: AMQPTransport
     description::String
 end
 
-function read_some!(t::SocketTransport, buf::Vector{UInt8})
+function read_some!(t::SocketTransport, buf::AbstractVector{UInt8})
     n = readbytes!(t.conn, buf, length(buf); all = false)
     n == 0 && throw(EOFError())
     return n
 end
-write_all(t::SocketTransport, bytes::Vector{UInt8}) = (write(t.conn, bytes); nothing)
+write_all(t::SocketTransport, bytes::AbstractVector{UInt8}) = (write(t.conn, bytes); nothing)
 Base.close(t::SocketTransport) = (
     try
         close(t.conn)
@@ -46,7 +47,7 @@ mutable struct WebSocketTransport <: AMQPTransport
     description::String
 end
 
-function read_some!(t::WebSocketTransport, buf::Vector{UInt8})
+function read_some!(t::WebSocketTransport, buf::AbstractVector{UInt8})
     while t.pos > length(t.pending)
         msg = try
             HTTP.WebSockets.receive(t.ws)
@@ -63,7 +64,8 @@ function read_some!(t::WebSocketTransport, buf::Vector{UInt8})
     t.pos += n
     return n
 end
-write_all(t::WebSocketTransport, bytes::Vector{UInt8}) = (HTTP.WebSockets.send(t.ws, bytes); nothing)
+write_all(t::WebSocketTransport, bytes::AbstractVector{UInt8}) =
+    (HTTP.WebSockets.send(t.ws, bytes isa Vector{UInt8} ? bytes : Vector{UInt8}(bytes)); nothing)
 Base.close(t::WebSocketTransport) = (
     try
         close(t.ws)
@@ -94,11 +96,8 @@ function read_exact!(r::TransportReader, dest::Vector{UInt8}, n::Int = length(de
             r.start += k
             filled += k
         elseif n - filled >= length(r.buf)
-            # large read: bypass the buffer
-            tmp = Vector{UInt8}(undef, n - filled)
-            k = read_some!(r.transport, tmp)
-            copyto!(dest, filled + 1, tmp, 1, k)
-            filled += k
+            # large read: bypass the buffer and read straight into `dest`
+            filled += read_some!(r.transport, view(dest, (filled + 1):n))
         else
             k = read_some!(r.transport, r.buf)
             r.start = 1
