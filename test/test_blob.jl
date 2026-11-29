@@ -18,14 +18,15 @@ mutable struct MockStorage
     port::Int
     requests::Vector{Any}
     handler::Function
+    lock::ReentrantLock      # requests are recorded from concurrent handler tasks
 end
 
 function start_mock_storage()
-    ms = MockStorage(nothing, 0, Any[], req -> HTTP.Response(200))
+    ms = MockStorage(nothing, 0, Any[], req -> HTTP.Response(200), ReentrantLock())
     ms.server = HTTP.serve!("127.0.0.1", 0; listenany = true) do req
         body = req.body isa HTTP.EmptyBody ? UInt8[] : Vector{UInt8}(copy(req.body))
         r = (method = req.method, target = req.target, headers = Dict(lowercase(k) => v for (k, v) in req.headers), body = body)
-        push!(ms.requests, r)
+        @lock ms.lock push!(ms.requests, r)
         try
             return Base.invokelatest(ms.handler, r)
         catch err
@@ -246,7 +247,19 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
             @test S.b64decode(base64encode(v)) == v
         end
         for bad in ("abc", "ab=c", "a===", "YQ=a", "Y===", "YWJj\n")      # irregular input: same as base64decode
-            @test (try S.b64decode(bad) catch err typeof(err) end) == (try base64decode(bad) catch err typeof(err) end)
+            @test (
+                try
+                    S.b64decode(bad)
+                catch err
+                    typeof(err)
+                end
+            ) == (
+                try
+                    base64decode(bad)
+                catch err
+                    typeof(err)
+                end
+            )
         end
         @test S.parse_datetime("Mon, 05 Jan 2026 10:11:12 GMT") == DateTime(2026, 1, 5, 10, 11, 12)
         @test S.parse_datetime("Tue, 29 Feb 2028 23:59:59 GMT") == DateTime(2028, 2, 29, 23, 59, 59)
@@ -573,10 +586,18 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
                 HTTP.Response(404, ["x-ms-error-code" => "BlobNotFound"], xml_error("BlobNotFound", "gone away")) : inner(r)
             d = download_blob(small; max_concurrency = 3)
             fail[] = true
-            err = try readall(d); nothing catch e; e end
+            err = try
+                readall(d); nothing
+            catch e
+                e
+            end
             @test err isa ResourceNotFoundError && occursin("gone away", sprint(showerror, err))
             d = download_blob(small; max_concurrency = 3)
-            err = try readinto(d, IOBuffer()); nothing catch e; e end
+            err = try
+                readinto(d, IOBuffer()); nothing
+            catch e
+                e
+            end
             @test err isa ResourceNotFoundError
             ms.handler = inner
             # a blob that fits in the first response is returned without copying

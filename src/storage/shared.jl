@@ -28,14 +28,20 @@ const _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", 
 function _parse_rfc1123_fast(t::AbstractString)
     ncodeunits(t) == 29 || return nothing
     b = codeunits(t)
-    (b[4] == UInt8(',') && b[5] == b[8] == b[12] == b[17] == b[26] == UInt8(' ') &&
-        b[20] == b[23] == UInt8(':') && b[27] == UInt8('G') && b[28] == UInt8('M') && b[29] == UInt8('T')) || return nothing
+    (
+        b[4] == UInt8(',') && b[5] == b[8] == b[12] == b[17] == b[26] == UInt8(' ') &&
+            b[20] == b[23] == UInt8(':') && b[27] == UInt8('G') && b[28] == UInt8('M') && b[29] == UInt8('T')
+    ) || return nothing
     for i in (6, 7, 13, 14, 15, 16, 18, 19, 21, 22, 24, 25)
         _isdigit(b[i]) || return nothing
     end
     mon = findfirst(m -> codeunits(m) == view(b, 9:11), _MONTHS)
     mon === nothing && return nothing
-    num(i, n) = (v = 0; for k in i:(i + n - 1); v = 10v + _digit(b[k]); end; v)
+    num(i, n) = (
+        v = 0; for k in i:(i + n - 1)
+            v = 10v + _digit(b[k])
+        end; v
+    )
     y, d, H, M, S = num(13, 4), num(6, 2), num(18, 2), num(21, 2), num(24, 2)
     (1 <= d <= Dates.daysinmonth(y, mon) && H < 24 && M < 60 && S < 60) || return nothing
     return DateTime(y, mon, d, H, M, S)
