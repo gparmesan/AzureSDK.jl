@@ -146,3 +146,32 @@ using Dates, UUIDs, Test
         end
     end
 end
+
+# Returns at most `chunk` bytes per read, like a TLS connection (16 KiB records).
+mutable struct ChunkedTransport <: A.AMQPTransport
+    src::Vector{UInt8}
+    pos::Int
+    chunk::Int
+end
+function A.read_some!(t::ChunkedTransport, buf::AbstractVector{UInt8})
+    n = min(length(buf), t.chunk, length(t.src) - t.pos + 1)
+    n == 0 && throw(EOFError())
+    copyto!(buf, 1, t.src, t.pos, n)
+    t.pos += n
+    return n
+end
+
+@testset "TransportReader" begin
+    for (len, chunk) in ((5000, 1), (3 * 1024 * 1024, 7), (3 * 1024 * 1024, 16 * 1024), (3 * 1024 * 1024, 100_000))
+        src = rand(UInt8, len)
+        r = A.TransportReader(ChunkedTransport(src, 1, chunk); bufsize = 1024)
+        parts = [A.read_exact(r, 10), A.read_exact(r, len ÷ 2), A.read_exact(r, 3), A.read_exact(r, len - len ÷ 2 - 13)]
+        @test reduce(vcat, parts) == src
+    end
+    # a frame larger than the buffer is read straight into its destination (no temporaries per read)
+    src = rand(UInt8, 4 * 1024 * 1024)
+    r = A.TransportReader(ChunkedTransport(src, 1, 16 * 1024))
+    A.read_exact(r, 1024 * 1024)
+    @test (@allocated A.read_exact(r, 1024 * 1024)) < 2 * 1024 * 1024
+    @test_throws EOFError A.read_exact(A.TransportReader(ChunkedTransport(UInt8[1, 2], 1, 1)), 3)
+end

@@ -336,6 +336,43 @@ bodies(msgs) = [body_as_str(m) for m in msgs]
     end
 end
 
+@testset "ServiceBusMessageBatch sizes" begin
+    SB = AzureSDK.ServiceBus
+    # reference: the size of the encoded batch envelope + one data section per message
+    function expected_size(b)
+        prefix = length(SB._envelope_prefix(b))
+        return prefix + sum(x -> length(x) + (length(x) < 256 ? 5 : 8), b.messages; init = 0)
+    end
+    for (sid, pk) in ((nothing, nothing), ("s1", nothing), (nothing, "pk"))
+        b = SB.ServiceBusMessageBatch(20_000)
+        n = 0
+        while SB.try_add_message!(b, ServiceBusMessage(rand(UInt8, rand(1:600)); session_id = sid, partition_key = pk))
+            n += 1
+            @test size_in_bytes(b) == expected_size(b)
+        end
+        @test n == length(b) && size_in_bytes(b) <= 20_000
+        payload = SB.batch_payload(b)
+        @test length(payload) == size_in_bytes(b)
+        raw = AzureSDK.AMQP.decode_message(payload)
+        @test length(raw.body) == n
+        sid === nothing || @test raw.properties.group_id == sid
+    end
+    # a first message that does not fit leaves the batch reusable for another session
+    b = SB.ServiceBusMessageBatch(100)
+    @test !SB.try_add_message!(b, ServiceBusMessage(rand(UInt8, 200); session_id = "a"))
+    @test SB.try_add_message!(b, ServiceBusMessage("x"; session_id = "b"))
+    @test b.session_id == "b" && size_in_bytes(b) == expected_size(b)
+    @test_throws ArgumentError SB.try_add_message!(b, ServiceBusMessage("y"; session_id = "c"))
+    # adding is O(1): 20k messages take far less than the quadratic version did
+    b = SB.ServiceBusMessageBatch(10^8)
+    m = ServiceBusMessage(rand(UInt8, 64))
+    SB.try_add_message!(b, m)
+    t = @elapsed for _ in 1:20_000
+        SB.try_add_message!(b, m)
+    end
+    @test t < 1.0
+end
+
 # ---------------------------------------------------------------------------
 # REST transport against a local HTTP stand-in for the Service Bus REST API
 # ---------------------------------------------------------------------------

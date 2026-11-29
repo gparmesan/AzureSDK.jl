@@ -195,13 +195,42 @@ function xfind(e::XElement, tag::AbstractString)
 end
 xfind(::Nothing, ::AbstractString) = nothing
 
+"""
+    XIndex(e::XElement)
+
+The child elements of `e` indexed by tag (first occurrence wins). `xfind`,
+`xchildtext` and the helpers built on them accept it in place of `e`, which
+turns the many lookups made on one element (e.g. a blob's `Properties`) from
+linear scans into hash lookups.
+"""
+struct XIndex
+    children::Dict{String, XElement}
+end
+function XIndex(e::XElement)
+    d = Dict{String, XElement}()
+    sizehint!(d, length(e.children))
+    for c in e.children
+        c isa XElement && get!(d, c.tag, c)
+    end
+    return XIndex(d)
+end
+xfind(x::XIndex, tag::AbstractString) = get(x.children, tag, nothing)
+
 "All child elements named `tag` (or all child elements when `tag === nothing`)."
 xfindall(e::XElement, tag::Union{Nothing, AbstractString} = nothing) =
     XElement[c for c in e.children if c isa XElement && (tag === nothing || c.tag == tag)]
 xfindall(::Nothing, tag = nothing) = XElement[]
 
 "Concatenated text content of an element."
-xtext(e::XElement) = join(c for c in e.children if c isa String)
+function xtext(e::XElement)
+    ch = e.children
+    isempty(ch) && return ""
+    if length(ch) == 1     # the usual case: one text node (or a single child element)
+        c = ch[1]
+        return c isa String ? c : ""
+    end
+    return join(c for c in ch if c isa String)
+end
 xtext(::Nothing) = nothing
 
 "Text of the child element `tag`, or `default` when absent."

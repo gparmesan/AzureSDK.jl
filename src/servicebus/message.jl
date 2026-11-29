@@ -292,9 +292,11 @@ mutable struct ServiceBusMessageBatch
     size_in_bytes::Int
     partition_key::Union{Nothing, String}
     session_id::Union{Nothing, String}
+    prefix::Vector{UInt8}       # encoded envelope prefix (fixed once the first message is added)
+    body_size::Int              # encoded size of the data sections added so far
 end
 ServiceBusMessageBatch(max_size_in_bytes::Integer = 256 * 1024) =
-    ServiceBusMessageBatch(Int(max_size_in_bytes), Vector{UInt8}[], 0, nothing, nothing)
+    ServiceBusMessageBatch(Int(max_size_in_bytes), Vector{UInt8}[], 0, nothing, nothing, UInt8[], 0)
 
 Base.length(b::ServiceBusMessageBatch) = length(b.messages)
 Base.isempty(b::ServiceBusMessageBatch) = isempty(b.messages)
@@ -340,14 +342,18 @@ function try_add_message!(b::ServiceBusMessageBatch, m::Union{ServiceBusMessage,
         throw(ArgumentError("all messages in a batch must have the same session_id and partition_key"))
     end
     enc = AMQP.encode_message(to_amqp_message(m))
-    prefix = length(_envelope_prefix(b))
-    body = sum(x -> length(x) + (length(x) < 256 ? 5 : 8), b.messages; init = 0)
-    new_size = prefix + body + length(enc) + (length(enc) < 256 ? 5 : 8)
+    # The envelope depends only on the first message's session/partition key, so it
+    # is encoded once; the running body size keeps each add O(1).
+    first = isempty(b.messages)
+    first && (b.prefix = _envelope_prefix(b))
+    section = length(enc) + (length(enc) < 256 ? 5 : 8)
+    new_size = length(b.prefix) + b.body_size + section
     if new_size > b.max_size_in_bytes
-        isempty(b.messages) && (b.partition_key = nothing; b.session_id = nothing)
+        first && (b.partition_key = nothing; b.session_id = nothing; b.prefix = UInt8[])
         return false
     end
     push!(b.messages, enc)
+    b.body_size += section
     b.size_in_bytes = new_size
     return true
 end
@@ -369,7 +375,7 @@ end
 
 function batch_payload(b::ServiceBusMessageBatch)
     w = AMQP.ByteWriter(b.size_in_bytes + 16)
-    AMQP.writebytes!(w, _envelope_prefix(b))
+    AMQP.writebytes!(w, b.prefix)
     for enc in b.messages
         AMQP.writebyte!(w, AMQP.TC_DESCRIBED); AMQP.writebyte!(w, AMQP.TC_SMALLULONG)
         AMQP.writebyte!(w, AMQP.SECTION_DATA)

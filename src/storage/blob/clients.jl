@@ -430,7 +430,7 @@ end
 function _b64(v)
     v === nothing && return nothing
     try
-        return base64decode(v)
+        return b64decode(v)
     catch
         return nothing
     end
@@ -543,8 +543,9 @@ function _blob_properties_from_xml(e::XElement, container::AbstractString)
     )
     p.metadata = _xmetadata(e)
     p.tags = _xtags(e)
-    x = xfind(e, "Properties")
-    x === nothing && return p
+    props = xfind(e, "Properties")
+    props === nothing && return p
+    x = XIndex(props)
     p.creation_time = _xdate(x, "Creation-Time")
     p.last_modified = _xdate(x, "Last-Modified")
     p.etag = _xetag(x)
