@@ -203,7 +203,10 @@ end
             )
             A.authorize!(cc, "sb://localhost/q")
             @test issued[] == 1
-            @test timedwait(() -> issued[] >= 3, 10.0) === :ok
+            ok = timedwait(() -> issued[] >= 3, 10.0)
+            # this has failed once in CI; record the state needed to find out why
+            ok === :ok || @warn "CBS token refresh stalled" issued = issued[] alive = A._alive(cc) connection_state = A._conn_state(cc) error = A._conn_error(cc) session_state = (cc.session === nothing ? nothing : cc.session.state) authorized = copy(cc.authorized) now = time() refresher_done = (cc.refresher === nothing || istaskdone(cc.refresher))
+            @test ok === :ok
             close(cc)
             n = issued[]
             sleep(1.5)

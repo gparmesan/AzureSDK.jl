@@ -150,6 +150,9 @@ function _ensure_refresher!(cc::ClientConnection)
 end
 
 function _refresh_loop(cc::ClientConnection)
+    # Each condition below is logged once when it starts, not on every pass of the loop.
+    reported_dead = false
+    reported_error = false
     while true
         lock(cc.lock)
         try
@@ -158,8 +161,16 @@ function _refresh_loop(cc::ClientConnection)
             # sleep until the next refresh is due, waking immediately on close
             wait_until(() -> cc.closed, cc.cond, deadline_after(clamp(next - time(), 0.5, 30.0)))
             cc.closed && return
-            _alive(cc) || continue   # reconnect re-authorizes lazily
             now = time()
+            if !_alive(cc)
+                # A reconnect re-authorizes lazily, so no refresh is attempted here.
+                if !reported_dead && any(<=(now), values(cc.authorized))
+                    @info "CBS token refresh skipped: the connection is not open; it is re-authorized when next used" connection_state = _conn_state(cc) error = _conn_error(cc)
+                    reported_dead = true
+                end
+                continue
+            end
+            reported_dead = false
             for (audience, due) in collect(cc.authorized)
                 due > now && continue
                 try
@@ -170,14 +181,21 @@ function _refresh_loop(cc::ClientConnection)
                     cc.authorized[audience] = now + 10.0
                 end
             end
+            reported_error = false
         catch err
-            @debug "CBS refresh loop error" exception = err
+            if !reported_error
+                @warn "CBS token refresh loop failed; retrying" exception = (err, catch_backtrace())
+                reported_error = true
+            end
         finally
             unlock(cc.lock)
         end
     end
     return
 end
+
+_conn_state(cc::ClientConnection) = cc.conn === nothing ? :none : @lock(cc.conn.lock, cc.conn.state)
+_conn_error(cc::ClientConnection) = cc.conn === nothing ? nothing : @lock(cc.conn.lock, cc.conn.error)
 
 "Management link to `address` on the current connection (cached per generation by callers)."
 function open_management(cc::ClientConnection, address::AbstractString; audience::Union{Nothing, AbstractString} = nothing)
