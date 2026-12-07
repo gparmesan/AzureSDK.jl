@@ -328,8 +328,8 @@ end
 # (letter, field) in the order the service expects.
 const _BLOB_PERMS = (
     ('r', :read), ('a', :add), ('c', :create), ('w', :write), ('d', :delete),
-    ('x', :delete_previous_version), ('y', :permanent_delete), ('t', :tag), ('m', :move), ('e', :execute),
-    ('i', :set_immutability_policy),
+    ('x', :delete_previous_version), ('y', :permanent_delete), ('l', :list), ('t', :tag), ('m', :move),
+    ('e', :execute), ('i', :set_immutability_policy),
 )
 const _CONTAINER_PERMS = (
     ('r', :read), ('a', :add), ('c', :create), ('w', :write), ('d', :delete),

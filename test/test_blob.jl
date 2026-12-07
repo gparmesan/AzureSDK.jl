@@ -302,6 +302,16 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
             )
         )
         @test occursin("st=2026-01-01T00%3A00%3A00Z", tok)
+        # the service reads '\\' in a blob name as '/'
+        @test generate_blob_sas("acct", "cont", "dir\\file.txt"; account_key = DEVKEY, permission = "r", expiry = se) ==
+            generate_blob_sas("acct", "cont", "dir/file.txt"; account_key = DEVKEY, permission = "r", expiry = se)
+        # directory SAS with list permission
+        @test string(BlobSasPermissions("lr")) == "rl" && BlobSasPermissions(list = true).list
+        p = q(generate_blob_sas("acct", "cont", "a/b/"; is_directory = true, account_key = DEVKEY, permission = "rl", expiry = se))
+        @test p["sr"] == "d" && p["sdd"] == "2" && p["sp"] == "rl"
+        @test p["sig"] == sign(join(["rl", "", "2026-01-02T00:00:00Z", "/blob/acct/cont/a/b/", "", "", "", sv, "d", "", "", "", "", "", "", ""], "\n"))
+        @test q(generate_blob_sas("acct", "cont", ""; is_directory = true, account_key = DEVKEY, permission = "l", expiry = se))["sdd"] == "0"
+        @test !haskey(q(generate_blob_sas("acct", "cont", "b"; account_key = DEVKEY, permission = "r", expiry = se)), "sdd")
         # container SAS with a stored access policy only
         p = q(generate_container_sas("acct", "cont"; account_key = DEVKEY, policy_id = "pol"))
         @test p["si"] == "pol" && !haskey(p, "sp") && p["sr"] == "c"
@@ -339,7 +349,7 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
             )
         ) == "racwdxyltfmei"
         @test string(AccountSasPermissions("icfptuacalyxdwr")) == "rwdxylacuptfi"
-        @test_throws ArgumentError BlobSasPermissions("rl")
+        @test_throws ArgumentError BlobSasPermissions("rf")
         @test string(ResourceTypes(object = true, service = true)) == "so"
         @test string(Services(blob = true, fileshare = true)) == "bf"
         @test_throws ArgumentError generate_blob_sas(

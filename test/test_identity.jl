@@ -221,6 +221,54 @@ end
                 q = HTTP.queryparams(HTTP.URI(r.target).query)
                 @test q["api-version"] == "2019-08-01" && q["mi_res_id"] == "/subscriptions/x/resourceGroups/y/providers/z"
             end
+            # Azure Arc: challenge with a key file, then the token; user-assigned identities
+            # are accepted only when the agent confirms them in the response
+            keydir = mktempdir()
+            keyfile = joinpath(keydir, "agent.key")
+            write(keyfile, "arc-secret")
+            confirm = Ref{Any}(nothing)     # identity field the agent puts in its response
+            arc_requests = Any[]
+            arc = HTTP.serve!("127.0.0.1", 0; listenany = true) do req
+                push!(arc_requests, req)
+                HTTP.header(req, "Authorization", "") == "Basic arc-secret" ||
+                    return HTTP.Response(401, ["WWW-Authenticate" => "Basic realm=$keyfile"], "")
+                body = Dict{String, Any}("access_token" => "arc-token", "expires_in" => 3600, "token_type" => "Bearer")
+                confirm[] === nothing || push!(body, confirm[])
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(body))
+            end
+            Identity._ARC_KEY_DIR_FOR_TESTS[] = keydir
+            try
+                withenv(
+                    "IDENTITY_ENDPOINT" => "http://127.0.0.1:$(HTTP.port(arc))/metadata/identity/oauth2/token",
+                    "IMDS_ENDPOINT" => "http://127.0.0.1:9", "IDENTITY_HEADER" => nothing, "MSI_ENDPOINT" => nothing
+                ) do
+                    @test get_token(ManagedIdentityCredential(), "https://vault.azure.net/.default").token == "arc-token"
+                    q = HTTP.queryparams(HTTP.URI(arc_requests[end].target).query)
+                    @test q["api-version"] == "2020-06-01" && !haskey(q, "client_id")
+                    cid = "11111111-2222-3333-4444-555555555555"
+                    rid = "/subscriptions/x/resourceGroups/y/providers/Microsoft.ManagedIdentity/userAssignedIdentities/z"
+                    for (kw, param, field, value) in (
+                            (:client_id, "client_id", "client_id", cid), (:object_id, "object_id", "object_id", cid),
+                            (:resource_id, "msi_res_id", "msi_res_id", rid), (:resource_id, "msi_res_id", "mi_res_id", rid),
+                        )
+                        mi = ManagedIdentityCredential(; kw => value)
+                        @test mi.kind === :azure_arc
+                        confirm[] = field => uppercase(value)          # compared case-insensitively
+                        @test get_token(mi, "https://vault.azure.net/.default").token == "arc-token"
+                        @test HTTP.queryparams(HTTP.URI(arc_requests[end].target).query)[param] == value
+                        # an agent that ignores the identity returns the system-assigned one
+                        for c in (nothing, field => "someone-else")
+                            confirm[] = c
+                            @test_throws ClientAuthenticationError get_token(
+                                ManagedIdentityCredential(; kw => value), "https://vault.azure.net/.default"
+                            )
+                        end
+                    end
+                end
+            finally
+                Identity._ARC_KEY_DIR_FOR_TESTS[] = nothing
+                HTTP.forceclose(arc)
+            end
             # no IMDS endpoint reachable inside DefaultAzureCredential -> unavailable, quickly
             withenv(
                 "AZURE_POD_IDENTITY_AUTHORITY_HOST" => "http://127.0.0.1:9", "IDENTITY_ENDPOINT" => nothing,
@@ -259,6 +307,41 @@ end
                         AzureDeveloperCliCredential(), "https://x/.default";
                         tenant_id = "x\" & calc & \""
                     )
+                end
+                # Azure Developer CLI: token output and the JSON error formats of different azd versions
+                azd = joinpath(dir, "azd")
+                write(
+                    azd, """
+                    #!/bin/sh
+                    case "\$*" in
+                      *https://new*) echo '{"error":"failed to get token: AADSTS70043: The refresh token has expired.","message":"x","suggestion":"y"}' >&2; exit 1 ;;
+                      *https://mixed*) printf '%s\\n' '{"type":"consoleMessage","timestamp":"t","data":{"message":""}}' '{"error":"AADSTS50076: MFA required"}' >&2; exit 1 ;;
+                      *https://legacy*) printf '%s\\n' '{"type":"consoleMessage","timestamp":"t","data":{"message":"\\nERROR: fetching token: boom\\n"}}' >&2; exit 1 ;;
+                      *https://plain*) echo 'something went wrong' >&2; exit 1 ;;
+                      *https://login*) echo '{"error":"not logged in, run `azd auth login` to login"}' >&2; exit 1 ;;
+                      *) echo '{"token": "azd-token", "expiresOn": "2030-01-02T03:04:05Z"}' ;;
+                    esac
+                    """
+                )
+                chmod(azd, 0o755)
+                withenv("PATH" => dir * ":" * ENV["PATH"]) do
+                    cred = AzureDeveloperCliCredential()
+                    t = get_token(cred, "https://ok/.default")
+                    @test t.token == "azd-token" && t.expires_on == floor(Int, datetime2unix(DateTime(2030, 1, 2, 3, 4, 5)))
+                    errmsg(scope) =
+                    try
+                        get_token(cred, scope); ""
+                    catch e
+                        e isa ClientAuthenticationError ? sprint(showerror, e) : string(typeof(e))
+                    end
+                    m = errmsg("https://new/.default")
+                    @test occursin("AADSTS70043: The refresh token has expired.", m) && !occursin("{", m)
+                    m = errmsg("https://mixed/.default")
+                    @test occursin("AADSTS50076: MFA required", m) && !occursin("{", m)
+                    m = errmsg("https://legacy/.default")
+                    @test occursin("ERROR: fetching token: boom", m) && !occursin("{", m)
+                    @test occursin("something went wrong", errmsg("https://plain/.default"))
+                    @test_throws CredentialUnavailableError get_token(cred, "https://login/.default")
                 end
                 withenv("PATH" => mktempdir()) do
                     @test_throws CredentialUnavailableError get_token(AzureCliCredential(), "https://x/.default")

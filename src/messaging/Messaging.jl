@@ -219,13 +219,26 @@ function _transport_type(t)
     throw(ArgumentError("invalid transport_type $(t)"))
 end
 
-function _normalize_namespace(ns::AbstractString)
+# Reduce a namespace to `host` or `host:port`. Azure reports namespaces as
+# URLs such as `https://myns.servicebus.windows.net:443/`; for such a URL the
+# path and the port (which belongs to the URL's scheme, not to AMQP) are
+# dropped, as in the Python SDK. A bare `host:port` keeps its port, and so does
+# any namespace of the development emulator.
+function _normalize_namespace(ns::AbstractString; keep_url_port::Bool = false)
     s = strip(ns)
+    had_scheme = false
     for prefix in ("sb://", "amqps://", "amqp://", "https://", "http://")
-        startswith(lowercase(s), prefix) && (s = s[(length(prefix) + 1):end])
+        if startswith(lowercase(s), prefix)
+            s = s[(length(prefix) + 1):end]
+            had_scheme = true
+            break
+        end
     end
-    s = rstrip(s, '/')
-    occursin('/', s) && throw(ArgumentError("fully_qualified_namespace must be a host name, e.g. 'myns.servicebus.windows.net'"))
+    i = findfirst(==('/'), s)
+    i === nothing || (s = s[1:prevind(s, i)])
+    if had_scheme && !keep_url_port
+        s = first(split(s, ':'))
+    end
     isempty(s) && throw(ArgumentError("fully_qualified_namespace must not be empty"))
     return String(s)
 end
@@ -237,7 +250,7 @@ function ClientConfig(
         retry_total::Integer = 3, retry_backoff_factor::Real = 0.8, retry_backoff_max::Real = 120.0,
         retry_mode = RetryMode.Exponential, auth_timeout::Real = 60.0, user_agent = nothing, _scheme = nothing
     )
-    ns = _normalize_namespace(fully_qualified_namespace)
+    ns = _normalize_namespace(fully_qualified_namespace; keep_url_port = use_development_emulator)
     host = first(split(ns, ':'))
     if occursin(':', ns) && port === nothing
         port = parse(Int, split(ns, ':')[2])
