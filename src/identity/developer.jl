@@ -53,6 +53,41 @@ function _sanitize_stderr(s::AbstractString)
     return length(msg) > 500 ? msg[1:prevind(msg, 500)] * "…" : msg
 end
 
+# azd writes its errors as JSON lines: `{"error":"…","message":"…"}` since
+# v1.23.7 (after an empty `consoleMessage` line in v1.23.7 to v1.23.15), and
+# `{"type":"consoleMessage","data":{"message":"ERROR: …"}}` before. Pass it
+# stderr and stdout together, so that a structured error in either one wins
+# over a legacy message. Returns the structured "error" text, else the first
+# legacy message, else `nothing`; a text left empty once `_sanitize_stderr` has
+# dropped its WARNING lines does not count.
+function _azd_error_message(output::AbstractString)
+    fallback = nothing
+    for line in split(output, '\n')
+        line = strip(line)
+        startswith(line, '{') || continue
+        obj = try
+            JSON.parse(line; dicttype = Dict{String, Any})
+        catch
+            continue
+        end
+        obj isa AbstractDict || continue
+        err = get(obj, "error", nothing)
+        if err isa AbstractString
+            msg = _sanitize_stderr(err)
+            isempty(msg) || return msg
+        end
+        data = get(obj, "data", nothing)
+        if fallback === nothing && data isa AbstractDict
+            m = get(data, "message", nothing)
+            if m isa AbstractString
+                msg = _sanitize_stderr(m)
+                isempty(msg) || (fallback = msg)
+            end
+        end
+    end
+    return fallback
+end
+
 """
     AzureCliCredential(; tenant_id="", additionally_allowed_tenants=String[], process_timeout=10)
 
@@ -182,7 +217,8 @@ function AzureCore.get_token_info(
             if occursin("azd auth login", e) || occursin("not logged in", e)
                 throw(CredentialUnavailableError("Please run 'azd auth login' from a command prompt to authenticate before using this credential."))
             end
-            throw(ClientAuthenticationError("Azure Developer CLI failed to get a token: $e"))
+            msg = something(_azd_error_message(string(err, '\n', out)), e)
+            throw(ClientAuthenticationError("Azure Developer CLI failed to get a token: $msg"))
         end
         obj = try
             JSON.parse(out; dicttype = Dict{String, Any})

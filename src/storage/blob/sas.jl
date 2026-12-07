@@ -59,7 +59,8 @@ function _service_sas(
         account_name, path, resource; account_key = nothing, user_delegation_key = nothing, permission = nothing,
         expiry = nothing, start = nothing, policy_id = nothing, ip = nothing, protocol = nothing, timestamp = nothing,
         cache_control = nothing, content_disposition = nothing, content_encoding = nothing, content_language = nothing,
-        content_type = nothing, encryption_scope = nothing, user_delegation_oid = nothing, correlation_id = nothing, perm_type
+        content_type = nothing, encryption_scope = nothing, user_delegation_oid = nothing, correlation_id = nothing,
+        directory_depth = nothing, perm_type
     )
     (account_key === nothing) == (user_delegation_key === nothing) &&
         throw(ArgumentError("exactly one of account_key and user_delegation_key must be given"))
@@ -96,7 +97,8 @@ function _service_sas(
     sig = _sas_sign(k === nothing ? account_key : k.value, join(parts, "\n"))
     fields = Pair{String, Any}[
         "st" => st, "se" => se, "sp" => sp, "sv" => SAS_VERSION, "sip" => ip, "spr" => spr,
-        "ses" => encryption_scope, "sr" => resource, "snapshot" => timestamp, "si" => policy_id,
+        "ses" => encryption_scope, "sr" => resource, "sdd" => directory_depth, "snapshot" => timestamp,
+        "si" => policy_id,
     ]
     if k !== nothing
         append!(
@@ -132,20 +134,31 @@ generate_container_sas(account_name::AbstractString, container_name::AbstractStr
 
 """
     generate_blob_sas(account_name, container_name, blob_name; snapshot=nothing, version_id=nothing,
-                      account_key=nothing, user_delegation_key=nothing, permission=nothing, expiry=nothing, ...) -> String
+                      is_directory=false, account_key=nothing, user_delegation_key=nothing, permission=nothing,
+                      expiry=nothing, ...) -> String
 
 Create a service SAS for a blob (or one of its snapshots / versions). Other
 keywords as for [`generate_container_sas`](@ref); `permission` is a
 [`BlobSasPermissions`](@ref) or string like `"r"`.
+
+With `is_directory=true`, `blob_name` names a virtual directory (a leading or
+trailing `/` is ignored) and the SAS grants access to the blobs below it, on
+accounts with a hierarchical namespace; combine it with `list` permission to
+list them.
 """
 function generate_blob_sas(
         account_name::AbstractString, container_name::AbstractString, blob_name::AbstractString;
-        snapshot = nothing, version_id = nothing, kwargs...
+        snapshot = nothing, version_id = nothing, is_directory::Bool = false, kwargs...
     )
-    resource = version_id !== nothing ? "bv" : snapshot !== nothing ? "bs" : "b"
+    # The service reads a backslash in a blob name as '/', and signs the name that way.
+    name = replace(blob_name, '\\' => '/')
+    # It rebuilds a directory's path from the request and its depth, without a leading or trailing '/'.
+    is_directory && (name = strip(name, '/'))
+    resource = is_directory ? "d" : version_id !== nothing ? "bv" : snapshot !== nothing ? "bs" : "b"
     ts = something(_snapshot_id(snapshot), version_id, Some(nothing))
+    depth = is_directory ? (isempty(name) ? 0 : length(split(name, '/'))) : nothing
     return _service_sas(
-        account_name, string("/", container_name, "/", blob_name), resource;
-        perm_type = BlobSasPermissions, timestamp = ts, kwargs...
+        account_name, string("/", container_name, "/", name), resource;
+        directory_depth = depth, perm_type = BlobSasPermissions, timestamp = ts, kwargs...
     )
 end

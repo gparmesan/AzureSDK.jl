@@ -67,17 +67,45 @@ function _check_outcome(outcome)
     throw(AMQPException(:delivery, Symbol("com.microsoft:server-busy"), "the service did not accept the message ($(typeof(outcome)))"))
 end
 
+const _MAX_BATCH_SIZE_PROPERTY = Symbol("com.microsoft:max-message-batch-size")
+const _MAX_BATCH_SIZE_STANDARD = 256 * 1024
+const _MAX_BATCH_SIZE_PREMIUM = 1024 * 1024
+
+# (largest single message, largest batch) the entity accepts, in bytes. On
+# Premium entities that allow large messages, `max-message-size` can be up to
+# 100 MB while batches are still limited to 1 MB; the service reports that
+# limit in the `com.microsoft:max-message-batch-size` attach property.
+_link_size_limits(link) = _size_limits(link.max_message_size, AMQP.remote_properties(link))
+
+function _size_limits(mms::Integer, properties)
+    message_limit = mms > 0 ? Int(min(mms, typemax(Int))) : _MAX_BATCH_SIZE_STANDARD
+    v = properties === nothing ? nothing : get(properties, _MAX_BATCH_SIZE_PROPERTY, nothing)
+    batch_limit = if v isa Integer && v > 0
+        Int(min(v, typemax(Int)))
+    elseif mms >= _MAX_BATCH_SIZE_PREMIUM
+        _MAX_BATCH_SIZE_PREMIUM
+    else
+        min(message_limit, _MAX_BATCH_SIZE_STANDARD)
+    end
+    return message_limit, min(batch_limit, message_limit)
+end
+
+function _sender_size_limits(s::ServiceBusSender, operation::String)
+    s.client.config.transport_type == TransportType.Http &&
+        return (_MAX_BATCH_SIZE_STANDARD, _MAX_BATCH_SIZE_STANDARD)
+    return _link_size_limits(_run(() -> _sender_link(s), s, operation))
+end
+
 """
     create_message_batch(sender; max_size_in_bytes=nothing) -> ServiceBusMessageBatch
+
+Create an empty batch. Its default size limit is the batch size the entity
+accepts (`com.microsoft:max-message-batch-size`, 1 MB on Premium, 256 KB on
+Standard), which can be smaller than the largest single message.
 """
 function create_message_batch(s::ServiceBusSender; max_size_in_bytes::Union{Nothing, Integer} = nothing)
     _check_open(s)
-    limit = if s.client.config.transport_type == TransportType.Http
-        256 * 1024
-    else
-        link = _run(() -> _sender_link(s), s, "create_message_batch")
-        link.max_message_size > 0 ? Int(min(link.max_message_size, typemax(Int))) : 256 * 1024
-    end
+    limit = _sender_size_limits(s, "create_message_batch")[2]
     if max_size_in_bytes !== nothing
         max_size_in_bytes > limit && throw(
             ArgumentError(
@@ -113,7 +141,10 @@ end
 
 function send_messages(s::ServiceBusSender, messages::AbstractVector{<:Union{ServiceBusMessage, AMQPMessage}}; timeout = nothing)
     isempty(messages) && return nothing
-    batch = create_message_batch(s)
+    _check_open(s)
+    # A single message is sent on its own, so only the message size limit applies.
+    message_limit, batch_limit = _sender_size_limits(s, "send_messages")
+    batch = ServiceBusMessageBatch(length(messages) == 1 ? message_limit : batch_limit)
     for m in messages
         try_add_message!(batch, m) || throw(
             MessageSizeExceededError(

@@ -103,6 +103,30 @@ AzureCore.get_token_info(::StaticTokenCredential, scopes...; kwargs...) =
         ).scheme_override === :loopback
     end
 
+    @testset "namespace given as a URL" begin
+        cfg(ns; kw...) = Messaging.ClientConfig(ns, StaticTokenCredential(), "scope", "test"; kw...)
+        # the form Azure reports when a namespace is provisioned
+        c = cfg("https://myns.servicebus.windows.net:443/")
+        @test c.fully_qualified_namespace == "myns.servicebus.windows.net" && c.port === nothing
+        for ns in (
+                "myns.servicebus.windows.net", "sb://myns.servicebus.windows.net/", "amqps://myns.servicebus.windows.net",
+                "https://myns.servicebus.windows.net/some/path", "myns.servicebus.windows.net/",
+                "http://myns.servicebus.windows.net:80",
+            )
+            c = cfg(ns)
+            @test c.fully_qualified_namespace == "myns.servicebus.windows.net" && c.port === nothing
+        end
+        # the port of an AMQP URL or a bare host:port is the AMQP port and is kept, and so is the emulator's
+        @test cfg("myns.servicebus.windows.net:5671").port == 5671
+        for ns in ("amqps://broker.example:15671", "sb://broker.example:15671/", "amqp://broker.example:15671/x")
+            c = cfg(ns)
+            @test c.fully_qualified_namespace == "broker.example" && c.port == 15671
+        end
+        c = cfg("sb://localhost:5672/"; use_development_emulator = true)
+        @test c.fully_qualified_namespace == "localhost" && c.port == 5672
+        @test_throws ArgumentError cfg("https://")
+    end
+
     @testset "local and emulator hosts" begin
         for h in ("localhost", "LOCALHOST", "app.localhost", "127.0.0.1", "127.1.2.3", "::1", "[::1]")
             @test AzureCore.is_local_host(h)

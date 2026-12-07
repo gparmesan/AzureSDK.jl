@@ -6,7 +6,38 @@ All notable changes to AzureSDK.jl are listed here. The format follows
 
 ## [Unreleased]
 
+Changes ported from the Azure SDK for Python releases of September to
+November 2026 (azure-servicebus 7.15.0, azure-identity 1.26.0–1.27.0,
+azure-storage-blob 12.31.0 and 12.32.0b1).
+
+### Added
+
+- Identity: `ManagedIdentityCredential` supports user-assigned identities on
+  Azure Arc-enabled servers (by `client_id`, `object_id` or `resource_id`). A
+  token is accepted only if the agent's response confirms the requested
+  identity, since older agents silently return the system-assigned one.
+- Blob Storage: `BlobSasPermissions` has a `list` permission (`l`), and
+  `generate_blob_sas(...; is_directory=true)` creates a directory-scoped SAS
+  (`sr=d`, with `sdd` set to the directory depth).
+
 ### Fixed
+
+- Service Bus: batches are limited by the entity's batch size limit
+  (`com.microsoft:max-message-batch-size`, 1 MB on Premium) instead of its
+  message size limit, which is up to 100 MB on Premium entities that allow
+  large messages, so `send_messages` no longer builds batches the service
+  rejects. Single messages can still be as large as the entity allows.
+- Service Bus and Event Hubs: a namespace given as a URL, such as
+  `https://myns.servicebus.windows.net:443/` (the form Azure reports when a
+  namespace is created), is reduced to its host name. The URL's port was used
+  as the AMQP port, and a path was rejected. The port of an `sb://`,
+  `amqp://` or `amqps://` URL or of a bare `host:port`, and any port of a
+  development emulator namespace, is still used as the AMQP port.
+- Blob Storage: a SAS for a blob name containing a backslash is now valid. The
+  service reads `\` as `/`, and the SAS is signed for that name.
+- Identity: `AzureDeveloperCliCredential` reports the message of azd's JSON
+  error output (azd 1.23.7 and later, and the older `consoleMessage` format)
+  instead of the raw JSON.
 
 - The package now loads on macOS and Windows. `src/storage/blob/blob.jl` and
   `src/storage/blob/Blob.jl` were the same file on their case-insensitive

@@ -84,6 +84,40 @@ bodies(msgs) = [body_as_str(m) for m in msgs]
             complete_message(r, x)
         end
 
+        @testset "batch size limit separate from message size (Premium large messages)" begin
+            MockBroker.entity!(b, "big")
+            b.max_message_size = UInt64(10 * 1024 * 1024)
+            b.max_message_batch_size = 1024 * 1024
+            b.split_outgoing = 60_000         # deliver large messages in several frames
+            s = get_queue_sender(client, "big")
+            r = get_queue_receiver(client, "big"; max_wait_time = 2, receive_mode = ServiceBusReceiveMode.RECEIVE_AND_DELETE)
+            try
+                @test max_size_in_bytes(create_message_batch(s)) == 1024 * 1024
+                @test_throws ArgumentError create_message_batch(s; max_size_in_bytes = 2 * 1024 * 1024)
+                # a single message may be larger than a batch
+                big = String(rand('a':'z', 2 * 1024 * 1024))
+                send_messages(s, ServiceBusMessage(big))
+                got = bodies(receive_messages(r; max_message_count = 1))
+                @test length(got) == 1 && got[1] == big
+                # several messages are limited by the batch size
+                @test_throws MessageSizeExceededError send_messages(
+                    s, [ServiceBusMessage(String(rand('a':'z', 600 * 1024))) for _ in 1:2]
+                )
+            finally
+                close(s); close(r)
+                b.max_message_size = UInt64(256 * 1024)
+                b.max_message_batch_size = nothing
+                b.split_outgoing = 0
+            end
+            # without the property, a large max-message-size means a Premium entity: 1 MB batches
+            @test ServiceBus._size_limits(UInt64(100 * 1024 * 1024), nothing) == (100 * 1024 * 1024, 1024 * 1024)
+            @test ServiceBus._size_limits(UInt64(256 * 1024), nothing) == (256 * 1024, 256 * 1024)
+            @test ServiceBus._size_limits(UInt64(0), nothing) == (256 * 1024, 256 * 1024)
+            @test ServiceBus._size_limits(UInt64(100_000), Dict{Symbol, Any}()) == (100_000, 100_000)
+            props = Dict{Symbol, Any}(Symbol("com.microsoft:max-message-batch-size") => UInt64(2^20))
+            @test ServiceBus._size_limits(UInt64(10^8), props) == (10^8, 2^20)
+        end
+
         @testset "settlement after the link was lost uses the management link" begin
             s = get_queue_sender(client, "q2")
             r = get_queue_receiver(client, "q2"; max_wait_time = 2)

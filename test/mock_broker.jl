@@ -110,6 +110,7 @@ Base.@kwdef mutable struct Broker
     max_frame_size::UInt32 = UInt32(64 * 1024)
     split_outgoing::Int = 0           # >0: split outgoing transfers into chunks of this many bytes
     max_message_size::UInt64 = UInt64(256 * 1024)
+    max_message_batch_size::Union{Nothing, Int} = nothing   # sent as com.microsoft:max-message-batch-size
     put_tokens::Vector{Tuple{String, String}} = Tuple{String, String}[]   # (audience, type)
     reject_tokens::Bool = false
     drain_stall::Float64 = 0.0        # >0: pause this many seconds before handling a drain flow (slow broker)
@@ -365,6 +366,10 @@ function on_attach!(b::Broker, c::MConn, s::MSession, a::A.Attach)
         entity.session_locked_until[l.session_id] = until
         source = A.with_fields(source; filter = Dict{Any, Any}(Symbol("com.microsoft:session-filter") => l.session_id))
         props = Dict{Symbol, Any}(Symbol("com.microsoft:locked-until-utc") => until)
+    end
+    if our_role && kind === :entity && b.max_message_batch_size !== nothing
+        props = something(props, Dict{Symbol, Any}())
+        props[Symbol("com.microsoft:max-message-batch-size")] = UInt64(b.max_message_batch_size)
     end
     s.links[a.handle] = l
     send!(

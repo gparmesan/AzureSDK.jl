@@ -183,14 +183,22 @@ function _imds_token(c::ManagedIdentityCredential, resource::String)
     return parse_token_response(String(copy(resp.body)); source = "IMDS")
 end
 
+# Tests point this at a temporary directory; `nothing` means the agent's directory.
+const _ARC_KEY_DIR_FOR_TESTS = Ref{Union{Nothing, String}}(nothing)
+
 function _arc_key_dir()
+    _ARC_KEY_DIR_FOR_TESTS[] === nothing || return _ARC_KEY_DIR_FOR_TESTS[]
     return Sys.iswindows() ? joinpath(get(ENV, "ProgramData", "C:\\ProgramData"), "AzureConnectedMachineAgent", "Tokens") :
         Sys.islinux() ? "/var/opt/azcmagent/tokens" : nothing
 end
 
 function _arc_token(c::ManagedIdentityCredential, resource::String)
-    c.id_kind === nothing || throw(ArgumentError("Azure Arc managed identity does not support user-assigned identities"))
-    url = _mi_url(c.endpoint, ["api-version" => "2020-06-01", "resource" => resource])
+    url = _mi_url(
+        c.endpoint, vcat(
+            ["api-version" => "2020-06-01", "resource" => resource],
+            _id_query(c, ("client_id", "object_id", "msi_res_id"))
+        )
+    )
     resp = AzureCore.send_request(
         "GET", url; headers = ["Metadata" => "true"], retry = c.retry, timeout = 30.0,
         retry_status_codes = (429, 500, 502, 503, 504)
@@ -213,5 +221,34 @@ function _arc_token(c::ManagedIdentityCredential, resource::String)
         retry = c.retry, timeout = 30.0
     )
     resp.status == 200 || throw(_mi_error(resp, "Azure Arc managed identity"))
-    return parse_token_response(String(copy(resp.body)); source = "Azure Arc managed identity")
+    body = String(copy(resp.body))
+    _check_arc_identity(c, body)
+    return parse_token_response(body; source = "Azure Arc managed identity")
+end
+
+# Agents without support for user-assigned identities ignore the identity in
+# the request and return a token for the system-assigned identity: accept a
+# token only when the response names the identity that was requested.
+function _check_arc_identity(c::ManagedIdentityCredential, body::AbstractString)
+    c.id_kind === nothing && return nothing
+    obj = try
+        JSON.parse(body; dicttype = Dict{String, Any})
+    catch
+        nothing
+    end
+    returned = if !(obj isa AbstractDict)
+        nothing
+    elseif c.id_kind === :resource_id
+        something(_json_get(obj, "msi_res_id"), _json_get(obj, "mi_res_id"), Some(nothing))
+    else
+        _json_get(obj, String(c.id_kind))
+    end
+    returned isa AbstractString && lowercase(returned) == lowercase(c.id_value::String) && return nothing
+    throw(
+        ClientAuthenticationError(
+            "Azure Arc did not confirm the requested user-assigned managed identity in the token response. " *
+                "The agent likely does not support user-assigned managed identities and returned the " *
+                "system-assigned identity."
+        )
+    )
 end
