@@ -220,23 +220,24 @@ function _transport_type(t)
 end
 
 # Reduce a namespace to `host` or `host:port`. Azure reports namespaces as
-# URLs such as `https://myns.servicebus.windows.net:443/`; for such a URL the
-# path and the port (which belongs to the URL's scheme, not to AMQP) are
-# dropped, as in the Python SDK. A bare `host:port` keeps its port, and so does
-# any namespace of the development emulator.
+# URLs such as `https://myns.servicebus.windows.net:443/`; the path of a URL is
+# dropped, and so is the port of an `http(s)://` URL, which is the HTTP port and
+# not the AMQP one. A port given with `sb://`, `amqp://` or `amqps://`, or with
+# a bare `host:port`, is the AMQP port and is kept, and so is any port of a
+# development emulator namespace.
 function _normalize_namespace(ns::AbstractString; keep_url_port::Bool = false)
     s = strip(ns)
-    had_scheme = false
+    http_url = false
     for prefix in ("sb://", "amqps://", "amqp://", "https://", "http://")
         if startswith(lowercase(s), prefix)
             s = s[(length(prefix) + 1):end]
-            had_scheme = true
+            http_url = startswith(prefix, "http")
             break
         end
     end
     i = findfirst(==('/'), s)
     i === nothing || (s = s[1:prevind(s, i)])
-    if had_scheme && !keep_url_port
+    if http_url && !keep_url_port
         s = first(split(s, ':'))
     end
     isempty(s) && throw(ArgumentError("fully_qualified_namespace must not be empty"))

@@ -317,6 +317,8 @@ end
                       *https://new*) echo '{"error":"failed to get token: AADSTS70043: The refresh token has expired.","message":"x","suggestion":"y"}' >&2; exit 1 ;;
                       *https://mixed*) printf '%s\\n' '{"type":"consoleMessage","timestamp":"t","data":{"message":""}}' '{"error":"AADSTS50076: MFA required"}' >&2; exit 1 ;;
                       *https://legacy*) printf '%s\\n' '{"type":"consoleMessage","timestamp":"t","data":{"message":"\\nERROR: fetching token: boom\\n"}}' >&2; exit 1 ;;
+                      *https://warned*) printf '%s\\n' '{"type":"consoleMessage","timestamp":"t","data":{"message":"WARNING: feature x is in alpha"}}' '{"type":"consoleMessage","timestamp":"t","data":{"message":"\\nERROR: fetching token: bang\\n"}}' >&2; exit 1 ;;
+                      *https://streams*) echo '{"type":"consoleMessage","timestamp":"t","data":{"message":"Using tenant t1"}}'; echo '{"error":"AADSTS700082: The refresh token has expired."}' >&2; exit 1 ;;
                       *https://plain*) echo 'something went wrong' >&2; exit 1 ;;
                       *https://login*) echo '{"error":"not logged in, run `azd auth login` to login"}' >&2; exit 1 ;;
                       *) echo '{"token": "azd-token", "expiresOn": "2030-01-02T03:04:05Z"}' ;;
@@ -340,6 +342,12 @@ end
                     @test occursin("AADSTS50076: MFA required", m) && !occursin("{", m)
                     m = errmsg("https://legacy/.default")
                     @test occursin("ERROR: fetching token: boom", m) && !occursin("{", m)
+                    # a warning is skipped rather than reported as an empty message
+                    m = errmsg("https://warned/.default")
+                    @test occursin("ERROR: fetching token: bang", m) && !occursin("WARNING", m)
+                    # a structured error on stderr wins over a legacy message on stdout
+                    m = errmsg("https://streams/.default")
+                    @test occursin("AADSTS700082: The refresh token has expired.", m) && !occursin("Using tenant", m)
                     @test occursin("something went wrong", errmsg("https://plain/.default"))
                     @test_throws CredentialUnavailableError get_token(cred, "https://login/.default")
                 end

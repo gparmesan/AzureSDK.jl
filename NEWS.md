@@ -30,8 +30,9 @@ azure-storage-blob 12.31.0 and 12.32.0b1).
 - Service Bus and Event Hubs: a namespace given as a URL, such as
   `https://myns.servicebus.windows.net:443/` (the form Azure reports when a
   namespace is created), is reduced to its host name. The URL's port was used
-  as the AMQP port, and a path was rejected. A bare `host:port`, and any
-  namespace of the development emulator, keeps its port.
+  as the AMQP port, and a path was rejected. The port of an `sb://`,
+  `amqp://` or `amqps://` URL or of a bare `host:port`, and any port of a
+  development emulator namespace, is still used as the AMQP port.
 - Blob Storage: a SAS for a blob name containing a backslash is now valid. The
   service reads `\` as `/`, and the SAS is signed for that name.
 - Identity: `AzureDeveloperCliCredential` reports the message of azd's JSON

@@ -55,8 +55,11 @@ end
 
 # azd writes its errors as JSON lines: `{"error":"…","message":"…"}` since
 # v1.23.7 (after an empty `consoleMessage` line in v1.23.7 to v1.23.15), and
-# `{"type":"consoleMessage","data":{"message":"ERROR: …"}}` before. Returns the
-# structured "error" text, else the first non-empty legacy message, else `nothing`.
+# `{"type":"consoleMessage","data":{"message":"ERROR: …"}}` before. Pass it
+# stderr and stdout together, so that a structured error in either one wins
+# over a legacy message. Returns the structured "error" text, else the first
+# legacy message, else `nothing`; a text left empty once `_sanitize_stderr` has
+# dropped its WARNING lines does not count.
 function _azd_error_message(output::AbstractString)
     fallback = nothing
     for line in split(output, '\n')
@@ -69,14 +72,20 @@ function _azd_error_message(output::AbstractString)
         end
         obj isa AbstractDict || continue
         err = get(obj, "error", nothing)
-        err isa AbstractString && !isempty(strip(err)) && return _sanitize_stderr(err)
+        if err isa AbstractString
+            msg = _sanitize_stderr(err)
+            isempty(msg) || return msg
+        end
         data = get(obj, "data", nothing)
         if fallback === nothing && data isa AbstractDict
             m = get(data, "message", nothing)
-            m isa AbstractString && !isempty(strip(m)) && (fallback = m)
+            if m isa AbstractString
+                msg = _sanitize_stderr(m)
+                isempty(msg) || (fallback = msg)
+            end
         end
     end
-    return fallback === nothing ? nothing : _sanitize_stderr(fallback)
+    return fallback
 end
 
 """
@@ -208,7 +217,7 @@ function AzureCore.get_token_info(
             if occursin("azd auth login", e) || occursin("not logged in", e)
                 throw(CredentialUnavailableError("Please run 'azd auth login' from a command prompt to authenticate before using this credential."))
             end
-            msg = something(_azd_error_message(out), _azd_error_message(err), e)
+            msg = something(_azd_error_message(string(err, '\n', out)), e)
             throw(ClientAuthenticationError("Azure Developer CLI failed to get a token: $msg"))
         end
         obj = try

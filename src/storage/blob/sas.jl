@@ -141,8 +141,8 @@ Create a service SAS for a blob (or one of its snapshots / versions). Other
 keywords as for [`generate_container_sas`](@ref); `permission` is a
 [`BlobSasPermissions`](@ref) or string like `"r"`.
 
-With `is_directory=true`, `blob_name` names a virtual directory (without a
-leading or trailing `/`) and the SAS grants access to the blobs below it, on
+With `is_directory=true`, `blob_name` names a virtual directory (a leading or
+trailing `/` is ignored) and the SAS grants access to the blobs below it, on
 accounts with a hierarchical namespace; combine it with `list` permission to
 list them.
 """
@@ -152,9 +152,11 @@ function generate_blob_sas(
     )
     # The service reads a backslash in a blob name as '/', and signs the name that way.
     name = replace(blob_name, '\\' => '/')
+    # It rebuilds a directory's path from the request and its depth, without a leading or trailing '/'.
+    is_directory && (name = strip(name, '/'))
     resource = is_directory ? "d" : version_id !== nothing ? "bv" : snapshot !== nothing ? "bs" : "b"
     ts = something(_snapshot_id(snapshot), version_id, Some(nothing))
-    depth = is_directory ? (name in ("", "/") ? 0 : length(split(strip(name, '/'), '/'))) : nothing
+    depth = is_directory ? (isempty(name) ? 0 : length(split(name, '/'))) : nothing
     return _service_sas(
         account_name, string("/", container_name, "/", name), resource;
         directory_depth = depth, perm_type = BlobSasPermissions, timestamp = ts, kwargs...

@@ -309,7 +309,11 @@ Time:2026-01-01T00:00:00.0000000Z</Message></Error>"""
         @test string(BlobSasPermissions("lr")) == "rl" && BlobSasPermissions(list = true).list
         p = q(generate_blob_sas("acct", "cont", "a/b/"; is_directory = true, account_key = DEVKEY, permission = "rl", expiry = se))
         @test p["sr"] == "d" && p["sdd"] == "2" && p["sp"] == "rl"
-        @test p["sig"] == sign(join(["rl", "", "2026-01-02T00:00:00Z", "/blob/acct/cont/a/b/", "", "", "", sv, "d", "", "", "", "", "", "", ""], "\n"))
+        # signed for the path the service rebuilds from the request, without a trailing or leading '/'
+        @test p["sig"] == sign(join(["rl", "", "2026-01-02T00:00:00Z", "/blob/acct/cont/a/b", "", "", "", sv, "d", "", "", "", "", "", "", ""], "\n"))
+        for n in ("a/b", "/a/b", "/a/b/", "a\\b\\")
+            @test q(generate_blob_sas("acct", "cont", n; is_directory = true, account_key = DEVKEY, permission = "rl", expiry = se)) == p
+        end
         @test q(generate_blob_sas("acct", "cont", ""; is_directory = true, account_key = DEVKEY, permission = "l", expiry = se))["sdd"] == "0"
         @test !haskey(q(generate_blob_sas("acct", "cont", "b"; account_key = DEVKEY, permission = "r", expiry = se)), "sdd")
         # container SAS with a stored access policy only
